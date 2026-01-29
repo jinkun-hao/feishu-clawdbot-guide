@@ -97,14 +97,19 @@ async function handleFeishuMessage(params: {
     }
   }
 
-  // 3. 解析路由
+  // 3. 判断是否为群聊
+  // 在飞书中，如果 chatId 和 senderId 不同，说明是群聊
+  const isGroupChat = chatId !== senderId;
+  const chatType = isGroupChat ? "group" : "direct";
+
+  // 解析路由
   const route = core.channel.routing.resolveAgentRoute({
     cfg: ctx.cfg,
     channel: "feishu",
     accountId: account.accountId,
     peer: {
-      kind: "dm",
-      id: senderId,
+      kind: isGroupChat ? "group" : "dm",
+      id: isGroupChat ? chatId : senderId,
     },
   });
 
@@ -112,7 +117,8 @@ async function handleFeishuMessage(params: {
   const timestamp = Date.now();
   const sessionKey = `feishu:${account.accountId}:${chatId}`;
   const from = `feishu:${senderId}`;
-  const to = `user:${senderId}`;
+  // 如果是群聊，回复到群；如果是私聊，回复给用户
+  const to = isGroupChat ? chatId : `user:${senderId}`;
 
   const ctxPayload = core.channel.reply.finalizeInboundContext({
     Body: text,
@@ -122,8 +128,8 @@ async function handleFeishuMessage(params: {
     To: to,
     SessionKey: sessionKey,
     AccountId: route.accountId,
-    ChatType: "direct" as const,
-    ConversationLabel: `飞书用户 ${senderId}`,
+    ChatType: chatType as const,
+    ConversationLabel: isGroupChat ? `飞书群聊 ${chatId}` : `飞书用户 ${senderId}`,
     SenderName: senderId,
     SenderId: senderId,
     Provider: "feishu" as const,
