@@ -1,12 +1,12 @@
-import type { ClawdbotRuntime } from "clawdbot/plugin-sdk";
+import type { OpenClawRuntime } from "openclaw/plugin-sdk";
 
-let runtime: ClawdbotRuntime | null = null;
+let runtime: OpenClawRuntime | null = null;
 
-export function setFeishuRuntime(rt: ClawdbotRuntime) {
+export function setFeishuRuntime(rt: OpenClawRuntime) {
   runtime = rt;
 }
 
-export function getFeishuRuntime(): ClawdbotRuntime {
+export function getFeishuRuntime(): OpenClawRuntime {
   if (!runtime) {
     throw new Error("飞书 runtime 未初始化");
   }
