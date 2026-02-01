@@ -35,9 +35,9 @@ dist/
 build/
 out/
 
-# Clawdbot specific
-.clawdbot/
-clawdbot.json
+# OpenClaw specific
+.openclaw/
+openclaw.json
 
 # Backup files
 *.backup
