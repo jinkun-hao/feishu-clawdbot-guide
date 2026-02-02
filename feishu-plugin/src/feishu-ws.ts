@@ -20,6 +20,7 @@ type FeishuMessageEntry = {
   messageId: string;
   messageType: string;
   rawContent: string;
+  wasMentioned: boolean;
 };
 
 /**
@@ -30,10 +31,11 @@ async function handleFeishuMessage(params: {
   senderId: string;
   text: string;
   messageId: string;
+  wasMentioned: boolean;
   ctx: FeishuWsContext;
   core: PluginRuntime;
 }): Promise<void> {
-  const { chatId, senderId, text, messageId, ctx, core } = params;
+  const { chatId, senderId, text, messageId, wasMentioned, ctx, core } = params;
 
   // 1. 获取账户配置
   const account = ctx.account as {
@@ -136,7 +138,7 @@ async function handleFeishuMessage(params: {
     Surface: "feishu" as const,
     MessageSid: messageId,
     Timestamp: timestamp,
-    WasMentioned: false,
+    WasMentioned: wasMentioned,
     CommandAuthorized: true,
     OriginatingChannel: "feishu" as const,
     OriginatingTo: to,
@@ -256,6 +258,7 @@ export async function startFeishuWs(ctx: FeishuWsContext): Promise<void> {
           senderId: last.senderId,
           text,
           messageId: last.messageId,
+          wasMentioned: last.wasMentioned,
           ctx,
           core,
         });
@@ -273,7 +276,13 @@ export async function startFeishuWs(ctx: FeishuWsContext): Promise<void> {
     .start({
       eventDispatcher: new Lark.EventDispatcher({}).register({
         "im.message.receive_v1": async (data: {
-          message?: { chat_id?: string; message_id?: string; content?: string; message_type?: string };
+          message?: {
+            chat_id?: string;
+            message_id?: string;
+            content?: string;
+            message_type?: string;
+            mentions?: Array<{ id?: { user_id?: string; open_id?: string }; key?: string; name?: string }>;
+          };
           sender?: { sender_id?: { user_id?: string; open_id?: string }; sender_type?: string };
         }) => {
           const message = data?.message;
@@ -288,6 +297,7 @@ export async function startFeishuWs(ctx: FeishuWsContext): Promise<void> {
           const messageId = message.message_id ?? "";
           const messageType = message.message_type ?? "";
           const rawContent = message.content ?? "";
+          const mentions = message.mentions ?? [];
 
           let text = "";
           try {
@@ -297,8 +307,22 @@ export async function startFeishuWs(ctx: FeishuWsContext): Promise<void> {
             text = rawContent;
           }
 
+          // 判断是否为群聊
+          const isGroupChat = chatId !== senderId;
+
+          // 检查机器人是否被@
+          const wasMentioned = mentions.length > 0;
+
+          // 在群聊中，如果机器人没有被@，则忽略消息
+          if (isGroupChat && !wasMentioned) {
+            ctx.log?.debug?.(
+              `[feishu] 群聊消息未@机器人，忽略 chat=${chatId} from=${senderId}`,
+            );
+            return;
+          }
+
           ctx.log?.info?.(
-            `[feishu] 收到消息 chat=${chatId} from=${senderId} type=${messageType} len=${text.length}`,
+            `[feishu] 收到消息 chat=${chatId} from=${senderId} type=${messageType} mentioned=${wasMentioned} len=${text.length}`,
           );
 
           try {
@@ -309,6 +333,7 @@ export async function startFeishuWs(ctx: FeishuWsContext): Promise<void> {
               messageId,
               messageType,
               rawContent,
+              wasMentioned,
             });
           } catch (err) {
             ctx.log?.error?.(`[feishu] 入站投递失败: ${String(err)}`);
