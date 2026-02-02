@@ -7,6 +7,117 @@ import * as Lark from "@larksuiteoapi/node-sdk";
 import type { ChannelGatewayContext, PluginRuntime } from "clawdbot/plugin-sdk";
 import { getFeishuRuntime } from "./runtime.js";
 import { sendMessageFeishu } from "./send.js";
+import * as fs from "fs/promises";
+import * as path from "path";
+import * as os from "os";
+
+/**
+ * 获取飞书访问令牌
+ */
+async function getFeishuAccessToken(
+  appId: string,
+  appSecret: string,
+  ctx: FeishuWsContext
+): Promise<string | null> {
+  try {
+    const response = await fetch("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        app_id: appId,
+        app_secret: appSecret,
+      }),
+    });
+
+    const data = await response.json() as any;
+
+    if (data.code !== 0) {
+      ctx.log?.error?.(`[feishu] 获取访问令牌失败: ${data.code} ${data.msg}`);
+      return null;
+    }
+
+    return data.tenant_access_token;
+  } catch (err) {
+    ctx.log?.error?.(`[feishu] 获取访问令牌异常: ${String(err)}`);
+    return null;
+  }
+}
+
+/**
+ * 下载飞书图片并保存为临时文件
+ * 注意：消息中的图片需要使用特定的API下载
+ */
+async function downloadFeishuImage(
+  imageKey: string,
+  messageId: string,
+  appId: string,
+  appSecret: string,
+  ctx: FeishuWsContext
+): Promise<string | null> {
+  try {
+    // 获取访问令牌
+    const accessToken = await getFeishuAccessToken(appId, appSecret, ctx);
+    if (!accessToken) {
+      return null;
+    }
+
+    // 使用消息资源API下载图片
+    // 参考：https://open.feishu.cn/document/server-docs/im-v1/message-resource/get
+    const url = `https://open.feishu.cn/open-apis/im/v1/messages/${messageId}/resources/${imageKey}?type=image`;
+
+    ctx.log?.info?.(`[feishu] 下载图片URL: ${url}`);
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        "Authorization": `Bearer ${accessToken}`,
+      },
+    });
+
+    if (!response.ok) {
+      ctx.log?.warn?.(`[feishu] 下载图片失败: ${imageKey} - ${response.status} ${response.statusText}`);
+      const errorText = await response.text();
+      ctx.log?.warn?.(`[feishu] 错误详情: ${errorText}`);
+      return null;
+    }
+
+    // 检查Content-Type
+    const contentType = response.headers.get("content-type");
+    ctx.log?.info?.(`[feishu] 响应Content-Type: ${contentType}`);
+
+    // 获取图片数据
+    const arrayBuffer = await response.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+
+    // 检查是否是JSON错误响应
+    if (contentType?.includes("application/json")) {
+      const text = buffer.toString("utf-8");
+      ctx.log?.error?.(`[feishu] 下载返回JSON而非图片: ${text}`);
+      return null;
+    }
+
+    // 检查文件大小
+    if (buffer.length < 100) {
+      ctx.log?.warn?.(`[feishu] 下载的文件太小 (${buffer.length} bytes)，可能不是有效图片`);
+      const text = buffer.toString("utf-8");
+      ctx.log?.warn?.(`[feishu] 内容: ${text}`);
+      return null;
+    }
+
+    // 将图片保存为临时文件
+    const tmpDir = os.tmpdir();
+    const tmpFile = path.join(tmpDir, `feishu_${imageKey}.png`);
+    await fs.writeFile(tmpFile, buffer);
+
+    ctx.log?.info?.(`[feishu] 图片已保存: ${tmpFile} (${buffer.length} bytes)`);
+    return tmpFile;
+  } catch (err) {
+    ctx.log?.error?.(`[feishu] 下载图片异常: ${imageKey} - ${String(err)}`);
+    return null;
+  }
+}
 
 export type FeishuWsContext = Pick<
   ChannelGatewayContext,
@@ -15,12 +126,15 @@ export type FeishuWsContext = Pick<
 
 type FeishuMessageEntry = {
   chatId: string;
+  chatType: string;
   senderId: string;
   chatType?: string;
   text: string;
   messageId: string;
   messageType: string;
   rawContent: string;
+  wasMentioned: boolean;
+  imageKeys: string[];
 };
 
 /**
@@ -28,14 +142,17 @@ type FeishuMessageEntry = {
  */
 async function handleFeishuMessage(params: {
   chatId: string;
+  chatType: string;
   senderId: string;
   chatType?: string;
   text: string;
   messageId: string;
+  wasMentioned: boolean;
+  imageKeys: string[];
   ctx: FeishuWsContext;
   core: PluginRuntime;
 }): Promise<void> {
-  const { chatId, senderId, chatType, text, messageId, ctx, core } = params;
+  const { chatId, chatType, senderId, text, messageId, wasMentioned, imageKeys, ctx, core } = params;
 
   // 1. 获取账户配置
   const account = ctx.account as {
@@ -100,9 +217,11 @@ async function handleFeishuMessage(params: {
   }
 
   // 3. 判断是否为群聊
-  // 优先使用飞书事件的 chat_type（p2p 表示私聊）
-  const isGroupChat = chatType ? chatType !== "p2p" : chatId !== senderId;
+
+  // chat_type: "p2p" 表示私聊, "group" 表示群聊
+  const isGroupChat = chatType === "group";
   const resolvedChatType = isGroupChat ? "group" : "direct";
+
 
   // 解析路由
   const route = core.channel.routing.resolveAgentRoute({
@@ -115,6 +234,40 @@ async function handleFeishuMessage(params: {
     },
   });
 
+  // 3.5. 下载图片（如果有）
+  let messageBody = text;
+  const imageFilePaths: string[] = [];
+
+  if (imageKeys.length > 0) {
+    ctx.log?.info?.(`[feishu] 开始下载 ${imageKeys.length} 张图片...`);
+
+    const appId = account.config.appId;
+    const appSecret = account.config.appSecret;
+
+    if (appId && appSecret) {
+      for (const imageKey of imageKeys) {
+        const imagePath = await downloadFeishuImage(imageKey, messageId, appId, appSecret, ctx);
+        if (imagePath) {
+          imageFilePaths.push(imagePath);
+          ctx.log?.info?.(`[feishu] 图片下载成功: ${imageKey} -> ${imagePath}`);
+        }
+      }
+    }
+
+    // 将图片路径添加到消息中
+    if (imageFilePaths.length > 0) {
+      const imageRefs = imageFilePaths.map((path, idx) =>
+        `图片${idx + 1}: ${path}`
+      ).join("\n");
+
+      if (text.trim()) {
+        messageBody = `${text}\n\n${imageRefs}`;
+      } else {
+        messageBody = imageRefs;
+      }
+    }
+  }
+
   // 4. 构建 InboundContext
   const timestamp = Date.now();
   const sessionKey = `feishu:${account.accountId}:${chatId}`;
@@ -123,14 +276,16 @@ async function handleFeishuMessage(params: {
   const to = isGroupChat ? chatId : `user:${senderId}`;
 
   const ctxPayload = core.channel.reply.finalizeInboundContext({
-    Body: text,
-    RawBody: text,
-    CommandBody: text,
+    Body: messageBody,
+    RawBody: messageBody,
+    CommandBody: messageBody,
     From: from,
     To: to,
     SessionKey: sessionKey,
     AccountId: route.accountId,
+
     ChatType: resolvedChatType as const,
+
     ConversationLabel: isGroupChat ? `飞书群聊 ${chatId}` : `飞书用户 ${senderId}`,
     SenderName: senderId,
     SenderId: senderId,
@@ -138,7 +293,7 @@ async function handleFeishuMessage(params: {
     Surface: "feishu" as const,
     MessageSid: messageId,
     Timestamp: timestamp,
-    WasMentioned: false,
+    WasMentioned: wasMentioned,
     CommandAuthorized: true,
     OriginatingChannel: "feishu" as const,
     OriginatingTo: to,
@@ -259,6 +414,8 @@ export async function startFeishuWs(ctx: FeishuWsContext): Promise<void> {
           senderId: last.senderId,
           text,
           messageId: last.messageId,
+          wasMentioned: last.wasMentioned,
+          imageKeys: last.imageKeys,
           ctx,
           core,
         });
@@ -278,10 +435,11 @@ export async function startFeishuWs(ctx: FeishuWsContext): Promise<void> {
         "im.message.receive_v1": async (data: {
           message?: {
             chat_id?: string;
+            chat_type?: string;
             message_id?: string;
             content?: string;
             message_type?: string;
-            chat_type?: string;
+            mentions?: Array<{ id?: { user_id?: string; open_id?: string }; key?: string; name?: string }>;
           };
           sender?: { sender_id?: { user_id?: string; open_id?: string }; sender_type?: string };
         }) => {
@@ -298,17 +456,102 @@ export async function startFeishuWs(ctx: FeishuWsContext): Promise<void> {
           const messageId = message.message_id ?? "";
           const messageType = message.message_type ?? "";
           const rawContent = message.content ?? "";
+          const mentions = message.mentions ?? [];
+
+          // 调试：记录 mentions 信息
+          if (mentions.length > 0) {
+            ctx.log?.info?.(`[feishu] mentions 数组: ${JSON.stringify(mentions)}`);
+          } else {
+            ctx.log?.debug?.(`[feishu] mentions 数组为空`);
+          }
 
           let text = "";
+          const imageKeys: string[] = [];
+          let hasAtBot = false; // 是否@了机器人
+
           try {
             const content = JSON.parse(rawContent);
-            text = content.text ?? "";
-          } catch {
+
+            if (messageType === "text") {
+              // 纯文本消息
+              text = content.text ?? "";
+            } else if (messageType === "post") {
+              // 富文本消息（可能包含图片和文字）
+              // post 消息格式: { "zh_cn": { "title": "", "content": [[{"tag": "text", "text": "..."}]] } }
+              const postContent = content.zh_cn || content.en_us || content;
+              if (postContent && postContent.content) {
+                // 提取所有文本和图片内容，并检查是否有@
+                const textParts: string[] = [];
+                for (const line of postContent.content) {
+                  if (Array.isArray(line)) {
+                    for (const element of line) {
+                      if (element.tag === "text" && element.text) {
+                        textParts.push(element.text);
+                      } else if (element.tag === "img" && element.image_key) {
+                        imageKeys.push(element.image_key);
+                        // 不在文本中添加图片标记，图片会在后续处理中添加
+                      } else if (element.tag === "at") {
+                        // 检测到@
+                        hasAtBot = true;
+                        ctx.log?.info?.(`[feishu] 检测到@ user_id=${element.user_id}`);
+                      }
+                    }
+                  }
+                }
+                text = textParts.join(" ");
+              }
+            } else if (messageType === "image") {
+              // 纯图片消息
+              const imageKey = content.image_key ?? "";
+              if (imageKey) {
+                imageKeys.push(imageKey);
+                text = ""; // 纯图片消息，文本为空
+              }
+            } else {
+              // 其他类型消息（如文件等）暂不处理
+              ctx.log?.debug?.(
+                `[feishu] 忽略不支持的消息类型 type=${messageType} chat=${chatId} from=${senderId}`,
+              );
+              return;
+            }
+          } catch (err) {
+            ctx.log?.warn?.(`[feishu] 解析消息内容失败: ${String(err)}`);
             text = rawContent;
           }
 
+          // 如果没有文本内容且没有图片，忽略消息
+          if (!text.trim() && imageKeys.length === 0) {
+            ctx.log?.debug?.(
+              `[feishu] 忽略空消息 type=${messageType} chat=${chatId} from=${senderId}`,
+            );
+            return;
+          }
+
+          // 记录图片信息
+          if (imageKeys.length > 0) {
+            ctx.log?.info?.(
+              `[feishu] 消息包含 ${imageKeys.length} 张图片: ${imageKeys.join(", ")}`,
+            );
+          }
+
+          // 判断是否为群聊
+          // chat_type: "p2p" 表示私聊, "group" 表示群聊
+          const isGroupChat = chatType === "group";
+
+          // 检查机器人是否被@
+          // 优先使用从消息内容中提取的@信息，其次使用mentions数组
+          const wasMentioned = hasAtBot || mentions.length > 0;
+
+          // 在群聊中，如果机器人没有被@，则忽略消息
+          if (isGroupChat && !wasMentioned) {
+            ctx.log?.debug?.(
+              `[feishu] 群聊消息未@机器人，忽略 chat=${chatId} chatType=${chatType} from=${senderId}`,
+            );
+            return;
+          }
+
           ctx.log?.info?.(
-            `[feishu] 收到消息 chat=${chatId} from=${senderId} type=${messageType} chatType=${chatType} len=${text.length}`,
+            `[feishu] 收到消息 chat=${chatId} chatType=${chatType} from=${senderId} type=${messageType} mentioned=${wasMentioned} len=${text.length}`,
           );
 
           try {
@@ -320,6 +563,8 @@ export async function startFeishuWs(ctx: FeishuWsContext): Promise<void> {
               messageId,
               messageType,
               rawContent,
+              wasMentioned,
+              imageKeys,
             });
           } catch (err) {
             ctx.log?.error?.(`[feishu] 入站投递失败: ${String(err)}`);
