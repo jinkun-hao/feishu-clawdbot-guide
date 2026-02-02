@@ -128,6 +128,7 @@ type FeishuMessageEntry = {
   chatId: string;
   chatType: string;
   senderId: string;
+  chatType?: string;
   text: string;
   messageId: string;
   messageType: string;
@@ -143,6 +144,7 @@ async function handleFeishuMessage(params: {
   chatId: string;
   chatType: string;
   senderId: string;
+  chatType?: string;
   text: string;
   messageId: string;
   wasMentioned: boolean;
@@ -215,9 +217,11 @@ async function handleFeishuMessage(params: {
   }
 
   // 3. 判断是否为群聊
+
   // chat_type: "p2p" 表示私聊, "group" 表示群聊
   const isGroupChat = chatType === "group";
-  const internalChatType = isGroupChat ? "group" : "direct";
+  const resolvedChatType = isGroupChat ? "group" : "direct";
+
 
   // 解析路由
   const route = core.channel.routing.resolveAgentRoute({
@@ -279,7 +283,9 @@ async function handleFeishuMessage(params: {
     To: to,
     SessionKey: sessionKey,
     AccountId: route.accountId,
-    ChatType: internalChatType as const,
+
+    ChatType: resolvedChatType as const,
+
     ConversationLabel: isGroupChat ? `飞书群聊 ${chatId}` : `飞书用户 ${senderId}`,
     SenderName: senderId,
     SenderId: senderId,
